@@ -5,16 +5,46 @@ import { secp256k1 } from '@noble/curves/secp256k1'
 import bs58 from 'bs58'
 import { createOptionalServiceClient } from '@/lib/supabase/admin'
 import { fetchWalletDepositConfig } from '@/lib/db/settings'
-import { OFFICIAL_WALLET_DEPOSIT_CONFIG } from '@/lib/wallet/deposit-config'
+import { OFFICIAL_WALLET_DEPOSIT_CONFIG, parseWalletDepositConfig, type WalletDepositConfig } from '@/lib/wallet/deposit-config'
 import { deriveAddress, deriveEvmPrivateKey, deriveTronPrivateKey, deriveSolanaKeypair, type HdNetwork } from './hd-wallet'
 
 // The treasury config is the same for every wallet in a sweep listing; read
 // it once per 30 seconds instead of once per wallet.
-let walletsConfigCache: { at: number; value: Promise<Awaited<ReturnType<typeof fetchWalletDepositConfig>> | typeof OFFICIAL_WALLET_DEPOSIT_CONFIG> } | null = null
+let walletsConfigCache: { at: number; value: Promise<WalletDepositConfig> } | null = null
 
-async function getWalletsConfigSafe() {
+const CANONICAL_EVM_TREASURY = '0x467da810050d0e426875D350C6Ae10e4508f4eD1'
+
+async function readWalletConfigFromService(): Promise<WalletDepositConfig | null> {
+  const db = createOptionalServiceClient()
+  if (!db) return null
+  const { data, error } = await db
+    .from('platform_settings')
+    .select('value')
+    .eq('key', 'wallets')
+    .maybeSingle()
+  if (error || !data?.value) return null
+  try {
+    return parseWalletDepositConfig(data.value)
+  } catch {
+    return null
+  }
+}
+
+function applyCanonicalEvmTreasury(config: WalletDepositConfig): WalletDepositConfig {
+  return {
+    ...config,
+    bep20: { ...config.bep20, address: CANONICAL_EVM_TREASURY },
+    erc20: { ...config.erc20, address: CANONICAL_EVM_TREASURY },
+    base: { ...config.base, address: CANONICAL_EVM_TREASURY },
+  }
+}
+
+async function getWalletsConfigSafe(): Promise<WalletDepositConfig> {
   if (walletsConfigCache && Date.now() - walletsConfigCache.at < 30_000) return walletsConfigCache.value
-  const value = fetchWalletDepositConfig().catch(() => OFFICIAL_WALLET_DEPOSIT_CONFIG)
+  const value = readWalletConfigFromService()
+    .catch(() => null)
+    .then((config) => config ?? fetchWalletDepositConfig().catch(() => OFFICIAL_WALLET_DEPOSIT_CONFIG))
+    .then((config) => applyCanonicalEvmTreasury(config))
   walletsConfigCache = { at: Date.now(), value }
   return value
 }
